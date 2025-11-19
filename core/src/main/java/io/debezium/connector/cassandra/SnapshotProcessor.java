@@ -340,7 +340,14 @@ public class SnapshotProcessor extends AbstractProcessor {
      * it is not possible to query deletion time via cql, so instead calculate it from execution time (in milliseconds) + ttl (in seconds)
      */
     private static long calculateDeletionTs(Object executionTime, Object ttl) {
-        return TimeUnit.MICROSECONDS.convert((long) executionTime, TimeUnit.MILLISECONDS) + TimeUnit.MICROSECONDS.convert((int) ttl, TimeUnit.SECONDS);
+        try {
+            final int ttlInt = (int) ttl;
+            return TimeUnit.MICROSECONDS.convert((long) executionTime, TimeUnit.MILLISECONDS) + TimeUnit.MICROSECONDS.convert(ttlInt, TimeUnit.SECONDS);
+        }
+        catch (ClassCastException e) {
+            final long ttlLong = (long) ttl;
+            return TimeUnit.MICROSECONDS.convert((long) executionTime, TimeUnit.MILLISECONDS) + TimeUnit.MICROSECONDS.convert(ttlLong, TimeUnit.MILLISECONDS);
+        }
     }
 
     private static String ttlAlias(String colName) {

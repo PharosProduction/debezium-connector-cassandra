@@ -5,24 +5,19 @@
  */
 package io.debezium.connector.cassandra;
 
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nonnull;
 
+import org.apache.cassandra.cql3.CQLFragmentParser;
+import org.apache.cassandra.cql3.CqlParser;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.schema.KeyspaceParams;
-import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.TableId;
-import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.schema.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,7 +48,17 @@ public class Cassandra5SchemaChangeListener extends AbstractSchemaChangeListener
             assert keyspace.isPresent();
 
             onKeyspaceCreated(keyspace.get());
-            onTableCreated(tm);
+
+            if (Schema.instance.getKeyspaceMetadata(tm.getKeyspace().toString()).types.isEmpty()) {
+                session.getMetadata()
+                        .getKeyspace(tm.getKeyspace().toString())
+                        .get()
+                        .getUserDefinedTypes()
+                        .values()
+                        .forEach(udt -> QueryProcessor.executeOnceInternal(udt.describe(true)));
+            }
+
+            onTableCreated(tm, Schema.instance.getKeyspaceMetadata(tm.getKeyspace().toString()).types);
         }
 
         Set<String> cdcEnabledEntities = schemaHolder.getCdcEnabledTableMetadataSet()
@@ -134,6 +139,58 @@ public class Cassandra5SchemaChangeListener extends AbstractSchemaChangeListener
 
             org.apache.cassandra.schema.TableMetadata metadata = CreateTableStatement.parse(tableMetadata.describe(true),
                     tableMetadata.getKeyspace().toString())
+                    .id(TableId.fromUUID(uuid))
+                    .build();
+
+            final Keyspace keyspace = Keyspace.openWithoutSSTables(tableMetadata.getKeyspace().asInternal());
+            if (keyspace.hasColumnFamilyStore(metadata.id)) {
+                return;
+            }
+            keyspace.initCfCustom(ColumnFamilyStore.createColumnFamilyStore(keyspace,
+                    metadata.name,
+                    TableMetadataRef.forOfflineTools(metadata),
+                    new Directories(metadata),
+                    false,
+                    false,
+                    true));
+
+            final org.apache.cassandra.schema.KeyspaceMetadata current = Schema.instance.getKeyspaceMetadata(metadata.keyspace);
+            if (current == null) {
+                LOGGER.warn("Keyspace {} doesn't exist", metadata.keyspace);
+                return;
+            }
+            if (current.tables.get(tableMetadata.getName().toString()).isPresent()) {
+                LOGGER.debug("Table {}.{} is already added!", tableMetadata.getKeyspace(), tableMetadata.getName());
+                return;
+            }
+
+            Schema.instance.updateHandler.apply(schema -> schema.withAddedOrUpdated(current.withSwapped(current.tables.with(metadata))), true);
+            LOGGER.info("Added table [{}] to schema instance.", tableMetadata.describe(true));
+        }
+        catch (Exception e) {
+            LOGGER.warn("Error happened while adding table {}.{} to schema instance.", tableMetadata.getKeyspace(), tableMetadata.getName(), e);
+        }
+    }
+
+    public void onTableCreated(com.datastax.oss.driver.api.core.metadata.schema.TableMetadata tableMetadata, Types userTypes) {
+        Object cdc = tableMetadata.getOptions().get(CqlIdentifier.fromInternal("cdc"));
+        boolean cdcEnabled = cdc.toString().equals("true");
+
+        if (cdcEnabled) {
+            schemaHolder.addOrUpdateTableSchema(new KeyspaceTable(tableMetadata), getKeyValueSchema(tableMetadata));
+        }
+        try {
+            LOGGER.info("Table {}.{} detected to be added!", tableMetadata.getKeyspace(), tableMetadata.getName());
+
+            Optional<UUID> optionalId = tableMetadata.getId();
+            assert optionalId.isPresent();
+
+            UUID uuid = optionalId.get();
+
+            org.apache.cassandra.schema.TableMetadata metadata = CQLFragmentParser.parseAny(CqlParser::createTableStatement, tableMetadata.describe(true), "CREATE TABLE")
+                    .keyspace(tableMetadata.getKeyspace().toString())
+                    .prepare(null) // works around a messy ClientState/QueryProcessor class init deadlock
+                    .builder(userTypes)
                     .id(TableId.fromUUID(uuid))
                     .build();
 
@@ -259,8 +316,11 @@ public class Cassandra5SchemaChangeListener extends AbstractSchemaChangeListener
             Optional<UUID> optionalId = oldTableMetaData.getId();
             assert optionalId.isPresent();
 
-            org.apache.cassandra.schema.TableMetadata metadata = CreateTableStatement.parse(newTableMetadata.describe(true),
-                    newTableMetadata.getKeyspace().toString())
+            org.apache.cassandra.schema.TableMetadata metadata = CQLFragmentParser
+                    .parseAny(CqlParser::createTableStatement, newTableMetadata.describe(true), "CREATE TABLE")
+                    .keyspace(newTableMetadata.getKeyspace().toString())
+                    .prepare(null) // works around a messy ClientState/QueryProcessor class init deadlock
+                    .builder(Types.none())
                     .id(TableId.fromUUID(optionalId.get()))
                     .build();
 
